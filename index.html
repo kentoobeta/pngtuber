@@ -6,7 +6,7 @@
 <script>
 /* 自動更新チェック: version.json が新しければキャッシュを避けて1回だけ再読み込み */
 (function(){
-  var APP_VERSION = "v4";
+  var APP_VERSION = "v5";
   try{
     fetch("version.json?t=" + Date.now(), {cache:"no-store"})
       .then(function(r){ return r.ok ? r.json() : null; })
@@ -23,7 +23,7 @@
   }catch(e){}
 })();
 </script>
-<title>ぴこぴこPNGTuber v4</title>
+<title>ぴこぴこPNGTuber v5</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; margin: 0; background: #1a1a2e; color: #eee; }
@@ -62,7 +62,7 @@
 <div id="app"></div>
 <script>
 "use strict";
-/* ぴこぴこPNGTuber v4
+/* ぴこぴこPNGTuber v5
    聞き役ページ（このページ）でマイク音量を拾い、口の開き具合・まばたき・表情を
    Firebase Realtime Database 経由で OBS 表示ページへ送る。字幕ツールと同じ中継。 */
 const DATABASE_URL = "https://favorite-live-38408-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -249,10 +249,10 @@ function normalizeImages(d) {
 
 /* ================= LISTEN（聞き役） ================= */
 if (mode === "listen") {
-  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=3";
+  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=5";
   document.getElementById("app").innerHTML = `
   <div class="wrap">
-    <h1>🎭 ぴこぴこPNGTuber v4（聞き役）</h1>
+    <h1>🎭 ぴこぴこPNGTuber v5（聞き役）</h1>
     <div class="card">
       <button id="startBtn">マイクを始める</button>
       <span id="status" class="note">まだ始まってないよ</span>
@@ -487,24 +487,48 @@ if (mode === "listen") {
     }, interval);
   })();
 
-  /* ---- マイク音量 ---- */
-  let audioCtx = null;
+  /* ---- マイク音量（開始/停止トグル） ---- */
+  let audioCtx = null, micStream = null, rafId = null, micStarting = false;
+  async function stopMic() {
+    if (rafId != null) { cancelAnimationFrame(rafId); rafId = null; }
+    if (micStream) {
+      for (const track of micStream.getTracks()) track.stop();
+      micStream = null;
+    }
+    if (audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      try { await ctx.close(); } catch (e) {}
+    }
+    // 口・発話状態をリセットして表示側にも送る（表情はそのまま）
+    state.mouth = 0;
+    state.speaking = false;
+    publishState();
+    $("meter").style.width = "0%";
+    preview.style.transform = "translateX(-50%)";
+    $("status").textContent = "マイク停止中";
+    $("startBtn").textContent = "マイクを始める";
+  }
   $("startBtn").onclick = async () => {
-    if (audioCtx) return;
+    if (micStarting) return;
+    if (audioCtx || micStream) { await stopMic(); return; }
+    micStarting = true;
+    $("startBtn").textContent = "マイク準備中…";
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      micStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
       });
       audioCtx = new AudioContext();
-      const src = audioCtx.createMediaStreamSource(stream);
+      const src = audioCtx.createMediaStreamSource(micStream);
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 512;
       src.connect(analyser);
       const buf = new Float32Array(analyser.fftSize);
       $("status").textContent = "聞き取り中…喋ってみて";
-      $("startBtn").textContent = "聞き取り中";
+      $("startBtn").textContent = "マイクを止める";
       let smooth = 0, prevMouth = 0, silentSince = performance.now();
-      (function loop(now) {
+      const loop = now => {
+        if (!audioCtx) return; // 停止済みなら回さない
         analyser.getFloatTimeDomainData(buf);
         let sum = 0;
         for (const v of buf) sum += v * v;
@@ -523,10 +547,14 @@ if (mode === "listen") {
           ? -Math.abs(Math.sin(t * 11)) * settings.bounce * 0.6
           : Math.sin(t * 1.8) * settings.idleBounce * 0.6;
         preview.style.transform = `translateX(-50%) translateY(${y.toFixed(1)}px)`;
-        requestAnimationFrame(loop);
-      })(performance.now());
+        rafId = requestAnimationFrame(loop);
+      };
+      rafId = requestAnimationFrame(loop);
     } catch (err) {
+      await stopMic();
       $("status").textContent = "マイクが使えなかった: " + err.message;
+    } finally {
+      micStarting = false;
     }
   };
 
