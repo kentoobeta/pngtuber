@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ぴこぴこPNGTuber v1</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; margin: 0; background: #1a1a2e; color: #eee; }
+  body.display { background: transparent; overflow: hidden; }
+  #stage { position: fixed; inset: 0; }
+  #actor { position: absolute; transform: translate(-50%, -100%); will-change: transform; }
+  #actor img { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); opacity: 0; pointer-events: none; }
+  #actor img.on { opacity: 1; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; }
+  .card { background: #23233d; border-radius: 12px; padding: 14px 16px; margin: 12px 0; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; color: #c9b8ff; }
+  button { background: #7c4dff; color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 15px; cursor: pointer; }
+  button.sub { background: #3a3a5c; padding: 6px 12px; font-size: 13px; }
+  button.expr.active { background: #ff4081; }
+  input[type="text"] { width: 100%; padding: 8px; border-radius: 6px; border: 1px solid #555; background: #14142a; color: #eee; }
+  label.row { display: flex; align-items: center; gap: 10px; margin: 8px 0; font-size: 14px; }
+  label.row span.name { width: 190px; flex: none; }
+  label.row input[type="range"] { flex: 1; }
+  label.row span.val { width: 64px; flex: none; text-align: right; font-variant-numeric: tabular-nums; }
+  .slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .slot { background: #1a1a30; border: 1px dashed #555; border-radius: 10px; padding: 8px; text-align: center; font-size: 13px; }
+  .slot img { width: 96px; height: 96px; object-fit: contain; display: block; margin: 0 auto 6px;
+    background: repeating-conic-gradient(#333 0 25%, #222 0 50%) 0 0/16px 16px; border-radius: 6px; }
+  .slot .del { color: #ff8a80; background: none; padding: 2px 6px; font-size: 12px; }
+  #meterWrap { position: relative; height: 22px; background: #14142a; border-radius: 6px; overflow: hidden; margin: 8px 0 4px; }
+  #meter { height: 100%; width: 0%; background: linear-gradient(90deg, #69f0ae, #ffee58, #ff5252); }
+  .thMark { position: absolute; top: 0; bottom: 0; width: 3px; background: #fff; box-shadow: 0 0 4px #000; }
+  #previewBox { position: relative; height: 260px; background: repeating-conic-gradient(#2a2a44 0 25%, #20203a 0 50%) 0 0/24px 24px; border-radius: 10px; overflow: hidden; }
+  #previewActor { position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); height: 230px; }
+  .note { font-size: 12px; color: #aaa; line-height: 1.6; }
+  .warn { color: #ffd54f; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+"use strict";
+/* ぴこぴこPNGTuber v1
+   聞き役ページ（このページ）でマイク音量を拾い、口の開き具合・まばたき・表情を
+   Firebase Realtime Database 経由で OBS 表示ページへ送る。字幕ツールと同じ中継。 */
+const DATABASE_URL = "https://favorite-live-38408-default-rtdb.asia-southeast1.firebasedatabase.app";
+
+const params = new URLSearchParams(location.search);
+const mode = params.get("mode") === "display" ? "display" : "listen";
+let room = params.get("room") || localStorage.getItem("pt-room") || "";
+if (!room) room = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("");
+localStorage.setItem("pt-room", room);
+
+const DEFAULTS = {
+  sensitivity: 6,      // 音量の増幅率
+  th1: 12,             // 口が半開きになる音量（0-100）
+  th2: 35,             // 口が全開になる音量（0-100）
+  bounce: 18,          // 喋るときの跳ね幅 px（1080p基準）
+  idleBounce: 6,       // 待機時の上下幅 px
+  blink: true,         // まばたき
+  size: 45,            // イラストの高さ（画面高さに対する%）
+  posX: 85,            // 横位置 %
+  posY: 100            // 縦位置 %（足元）
+};
+const stored = JSON.parse(localStorage.getItem("pt-settings") || "{}");
+let settings = { ...DEFAULTS };
+for (const k of Object.keys(DEFAULTS)) if (stored[k] !== undefined) settings[k] = stored[k];
+
+/* ---------- transport: RTDB REST/SSE or BroadcastChannel ---------- */
+const useRTDB = !!DATABASE_URL && !DATABASE_URL.startsWith("__");
+const bc = useRTDB ? null : new BroadcastChannel("pngtuber-" + room);
+function publish(path, data) {
+  if (useRTDB) {
+    fetch(`${DATABASE_URL}/rooms/${room}/${path}.json`, { method: "PUT", body: JSON.stringify(data) }).catch(() => {});
+  } else bc.postMessage({ path, data });
+}
+const bcHandlers = {};
+function subscribe(path, cb) {
+  if (useRTDB) {
+    const es = new EventSource(`${DATABASE_URL}/rooms/${room}/${path}.json`);
+    es.addEventListener("put", e => { const d = JSON.parse(e.data); if (d.data != null) cb(d.data); });
+    es.addEventListener("patch", e => { const d = JSON.parse(e.data); if (d.data != null) cb(d.data); });
+  } else {
+    bcHandlers[path] = cb;
+    bc.onmessage = e => { const h = bcHandlers[e.data.path]; if (h) h(e.data.data); };
+  }
+}
+
+/* ---------- サンプル顔（画像未登録でも試せる内蔵SVG） ---------- */
+function sampleFace(mouth, eyesClosed) {
+  const mouthSvg = mouth === 0
+    ? '<path d="M92 138 Q100 144 108 138" stroke="#333" stroke-width="4" fill="none" stroke-linecap="round"/>'
+    : mouth === 1
+    ? '<ellipse cx="100" cy="140" rx="9" ry="7" fill="#7a3b3b"/>'
+    : '<ellipse cx="100" cy="142" rx="13" ry="16" fill="#7a3b3b"/><ellipse cx="100" cy="150" rx="8" ry="6" fill="#e57373"/>';
+  const eyes = eyesClosed
+    ? '<path d="M58 96 Q68 102 78 96" stroke="#333" stroke-width="5" fill="none" stroke-linecap="round"/><path d="M122 96 Q132 102 142 96" stroke="#333" stroke-width="5" fill="none" stroke-linecap="round"/>'
+    : '<circle cx="68" cy="96" r="8" fill="#333"/><circle cx="132" cy="96" r="8" fill="#333"/><circle cx="71" cy="93" r="3" fill="#fff"/><circle cx="135" cy="93" r="3" fill="#fff"/>';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+    <path d="M30 200 Q35 160 100 158 Q165 160 170 200 Z" fill="#7c4dff"/>
+    <circle cx="100" cy="95" r="72" fill="#ffe0bd"/>
+    <path d="M28 95 Q24 18 100 20 Q176 18 172 95 Q160 48 100 46 Q40 48 28 95Z" fill="#5d4037"/>
+    <circle cx="48" cy="122" r="11" fill="#ffb3c1" opacity=".8"/><circle cx="152" cy="122" r="11" fill="#ffb3c1" opacity=".8"/>
+    ${eyes}${mouthSvg}</svg>`;
+  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+}
+const SAMPLES = {
+  mouth0: sampleFace(0, false),
+  mouth1: sampleFace(1, false),
+  mouth2: sampleFace(2, false),
+  blink: sampleFace(0, true)
+};
+
+/* 画像データ: { mouth0, mouth1, mouth2, blink, exprs:[{id,name,img}] }
+   未登録スロットは null（表示側でサンプルにフォールバック） */
+let images = { mouth0: null, mouth1: null, mouth2: null, blink: null, exprs: [] };
+let state = { mouth: 0, speaking: false, blink: false, expr: null };
+
+function currentImageKey(st, imgs) {
+  if (st.expr && imgs.exprs.some(e => e.id === st.expr)) return "expr:" + st.expr;
+  if (st.blink && imgs.blink) return "blink";
+  return "mouth" + st.mouth;
+}
+function imageSrc(key, imgs) {
+  if (key.startsWith("expr:")) {
+    const e = imgs.exprs.find(x => x.id === key.slice(5));
+    return e ? e.img : SAMPLES.mouth0;
+  }
+  return imgs[key] || SAMPLES[key] || SAMPLES.mouth0;
+}
+/* 音量(0-100)から口段階。ヒステリシス付きでパカパカ防止 */
+function mouthLevel(level, th1, th2, prev) {
+  const drop = 0.75;
+  if (level >= th2 || (prev === 2 && level >= th2 * drop)) return 2;
+  if (level >= th1 || (prev >= 1 && level >= th1 * drop)) return 1;
+  return 0;
+}
+
+/* ================= DISPLAY（OBSブラウザソース） ================= */
+if (mode === "display") {
+  document.body.className = "display";
+  document.getElementById("app").innerHTML = `<div id="stage"><div id="actor"></div></div>`;
+  const actor = document.getElementById("actor");
+  const imgEls = new Map(); // key -> img
+  let curKey = null, speaking = false, amp = 0;
+
+  function ensureImg(key) {
+    if (!imgEls.has(key)) {
+      const el = document.createElement("img");
+      el.alt = "";
+      actor.appendChild(el);
+      imgEls.set(key, el);
+    }
+    const el = imgEls.get(key);
+    const src = imageSrc(key, images);
+    if (el.dataset.src !== src) { el.src = src; el.dataset.src = src; }
+    return el;
+  }
+  function render() {
+    const key = currentImageKey(state, images);
+    // 全スロットを事前に読み込んでおく（切替時のちらつき防止）
+    for (const k of ["mouth0", "mouth1", "mouth2", "blink"]) ensureImg(k);
+    for (const e of images.exprs) ensureImg("expr:" + e.id);
+    if (key !== curKey) {
+      for (const [k, el] of imgEls) el.classList.toggle("on", k === key);
+      curKey = key;
+    }
+    speaking = !!state.speaking;
+  }
+  function applySettings(s) {
+    for (const k of Object.keys(DEFAULTS)) if (s[k] !== undefined) settings[k] = s[k];
+    const h = settings.size; // vh
+    actor.style.left = settings.posX + "vw";
+    actor.style.top = settings.posY + "vh";
+    actor.style.width = "0"; actor.style.height = "0";
+    for (const el of imgEls.values()) el.style.height = h + "vh";
+  }
+  subscribe("pt-settings", s => { applySettings(s); });
+  subscribe("pt-images", d => { images = normalizeImages(d); curKey = null; render(); applySettings(settings); });
+  subscribe("pt-state", d => { state = { ...state, ...d }; render(); });
+  render(); applySettings(settings);
+
+  // ぴこぴこアニメーション（表示側でローカルに動かすので通信は状態変化だけ）
+  let t0 = performance.now();
+  (function anim(now) {
+    const t = (now - t0) / 1000;
+    const target = speaking ? settings.bounce : settings.idleBounce;
+    amp += (target - amp) * 0.12;
+    const scale = innerHeight / 1080;
+    const y = speaking
+      ? -Math.abs(Math.sin(t * 11)) * amp * scale
+      : Math.sin(t * 1.8) * amp * scale;
+    actor.style.transform = `translate(-50%, -100%) translateY(${y.toFixed(1)}px)`;
+    requestAnimationFrame(anim);
+  })(t0);
+}
+
+function normalizeImages(d) {
+  const out = { mouth0: null, mouth1: null, mouth2: null, blink: null, exprs: [] };
+  if (!d) return out;
+  for (const k of ["mouth0", "mouth1", "mouth2", "blink"]) if (typeof d[k] === "string") out[k] = d[k];
+  if (Array.isArray(d.exprs)) out.exprs = d.exprs.filter(e => e && e.id && e.img);
+  return out;
+}
+
+/* ================= LISTEN（聞き役） ================= */
+if (mode === "listen") {
+  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=1";
+  document.getElementById("app").innerHTML = `
+  <div class="wrap">
+    <h1>🎭 ぴこぴこPNGTuber v1（聞き役）</h1>
+    <div class="card">
+      <button id="startBtn">マイクを始める</button>
+      <span id="status" class="note">まだ始まってないよ</span>
+      <div id="meterWrap"><div id="meter"></div><div class="thMark" id="mark1"></div><div class="thMark" id="mark2"></div></div>
+      <div class="note">白い線が口の切替しきい値（左=半開き、右=全開）。喋ってメーターが線を越えると口が開くよ。</div>
+      <div id="previewBox"><img id="previewActor" alt=""></div>
+    </div>
+    <div class="card">
+      <h2>OBSに貼るURL（ブラウザソース 1920×1080、背景透明）</h2>
+      <input type="text" id="obsUrl" readonly value="${displayUrl}">
+      <p class="note">この聞き役タブは配信中ずっと開いたままにしてね。URLを知ってる人はイラストを見られるので人に見せないで。</p>
+      ${useRTDB ? "" : '<p class="note warn">⚠ ローカルモード: 同じブラウザのタブ同士でしか届きません（OBSには届きません）。</p>'}
+    </div>
+    <div class="card">
+      <h2>イラスト（透過PNG推奨。登録時に最大512pxへ縮小して保存）</h2>
+      <div class="slots" id="slots"></div>
+      <p class="note">未登録のスロットはサンプル顔が出るよ。まばたき画像を登録すると、数秒おきに一瞬目を閉じる。
+      画像はこのブラウザに保存され、表示側へは中継サーバー経由で送られる（1枚あたり数百KBまでが目安、合計2MB以下推奨）。</p>
+      <button class="sub" id="addExpr">＋ 表情差分を追加</button>
+      <span class="note">表情はボタン／数字キー（1〜9）で切替、0で通常に戻る。</span>
+      <div id="exprBtns" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>調整</h2>
+      <div id="sliders"></div>
+      <label class="row"><span class="name">まばたき</span><input type="checkbox" id="blinkChk"></label>
+    </div>
+  </div>`;
+
+  const $ = id => document.getElementById(id);
+  const preview = $("previewActor");
+
+  /* ---- IndexedDB に画像を保存 ---- */
+  const idb = new Promise((res, rej) => {
+    const req = indexedDB.open("pngtuber", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("kv");
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+  async function idbSet(key, val) {
+    const db = await idb;
+    return new Promise((res, rej) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(val, key);
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    });
+  }
+  async function idbGet(key) {
+    const db = await idb;
+    return new Promise((res, rej) => {
+      const rq = db.transaction("kv").objectStore("kv").get(key);
+      rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
+    });
+  }
+
+  function publishSettings() {
+    localStorage.setItem("pt-settings", JSON.stringify(settings));
+    publish("pt-settings", settings);
+    $("mark1").style.left = settings.th1 + "%";
+    $("mark2").style.left = settings.th2 + "%";
+  }
+  let lastStateJson = "";
+  function publishState() {
+    const j = JSON.stringify(state);
+    if (j === lastStateJson) return;
+    lastStateJson = j;
+    publish("pt-state", state);
+    preview.src = imageSrc(currentImageKey(state, images), images);
+  }
+  async function saveImages() {
+    await idbSet("images", images).catch(() => {});
+    const total = JSON.stringify(images).length;
+    if (total > 2 * 1024 * 1024) $("status").textContent = "⚠ 画像合計が2MB超え。表示が重くなるかも（縮小は自動でしてるよ）";
+    publish("pt-images", images);
+    renderSlots(); publishState();
+  }
+
+  /* ---- 画像アップロード: 最大512pxに縮小して dataURL 化 ---- */
+  function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const max = 512;
+        const scale = Math.min(1, max / Math.max(img.width, img.height));
+        const c = document.createElement("canvas");
+        c.width = Math.round(img.width * scale);
+        c.height = Math.round(img.height * scale);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        let url = c.toDataURL("image/png");
+        if (url.length > 500 * 1024) { // 大きすぎたら WebP（透過対応）で圧縮
+          const webp = c.toDataURL("image/webp", 0.85);
+          if (webp.length < url.length) url = webp;
+        }
+        URL.revokeObjectURL(img.src);
+        resolve(url);
+      };
+      img.onerror = reject;
+      img.src = URL.createObjectURL(file);
+    });
+  }
+
+  const SLOT_DEFS = [
+    ["mouth0", "口閉じ（通常）"], ["mouth1", "口 半開き"],
+    ["mouth2", "口 全開"], ["blink", "目閉じ（まばたき）"]
+  ];
+  function slotEl(label, src, onFile, onDelete) {
+    const div = document.createElement("div");
+    div.className = "slot";
+    div.innerHTML = `<img alt=""><div>${label}</div>`;
+    div.querySelector("img").src = src;
+    const input = document.createElement("input");
+    input.type = "file"; input.accept = "image/*"; input.style.display = "none";
+    input.onchange = async () => { if (input.files[0]) onFile(await fileToDataUrl(input.files[0])); };
+    const btn = document.createElement("button");
+    btn.className = "sub"; btn.textContent = "画像を選ぶ";
+    btn.onclick = () => input.click();
+    div.append(input, btn);
+    if (onDelete) {
+      const del = document.createElement("button");
+      del.className = "del"; del.textContent = "消す";
+      del.onclick = onDelete;
+      div.appendChild(del);
+    }
+    return div;
+  }
+  function renderSlots() {
+    const box = $("slots");
+    box.innerHTML = "";
+    for (const [key, label] of SLOT_DEFS) {
+      box.appendChild(slotEl(label, images[key] || SAMPLES[key],
+        url => { images[key] = url; saveImages(); },
+        images[key] ? () => { images[key] = null; saveImages(); } : null));
+    }
+    images.exprs.forEach((e, i) => {
+      box.appendChild(slotEl(`表情${i + 1}: ${e.name}`, e.img,
+        url => { e.img = url; saveImages(); },
+        () => { images.exprs.splice(i, 1); if (state.expr === e.id) state.expr = null; saveImages(); }));
+    });
+    const eb = $("exprBtns");
+    eb.innerHTML = "";
+    const normal = document.createElement("button");
+    normal.className = "sub expr" + (state.expr ? "" : " active");
+    normal.textContent = "通常 (0)";
+    normal.onclick = () => setExpr(null);
+    eb.appendChild(normal);
+    images.exprs.forEach((e, i) => {
+      const b = document.createElement("button");
+      b.className = "sub expr" + (state.expr === e.id ? " active" : "");
+      b.textContent = `${e.name} (${i + 1})`;
+      b.style.marginLeft = "6px";
+      b.onclick = () => setExpr(state.expr === e.id ? null : e.id);
+      eb.appendChild(b);
+    });
+  }
+  function setExpr(id) { state.expr = id; publishState(); renderSlots(); }
+  $("addExpr").onclick = () => {
+    const name = prompt("表情の名前（例: 笑い、驚き）", "表情" + (images.exprs.length + 1));
+    if (name == null) return;
+    const input = document.createElement("input");
+    input.type = "file"; input.accept = "image/*";
+    input.onchange = async () => {
+      if (!input.files[0]) return;
+      const url = await fileToDataUrl(input.files[0]);
+      images.exprs.push({ id: "e" + Date.now().toString(36), name: name || "表情", img: url });
+      saveImages();
+    };
+    input.click();
+  };
+  addEventListener("keydown", e => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+    const n = parseInt(e.key, 10);
+    if (n === 0) setExpr(null);
+    else if (n >= 1 && images.exprs[n - 1]) setExpr(images.exprs[n - 1].id);
+  });
+
+  /* ---- スライダー ---- */
+  const SLIDERS = [
+    ["sensitivity", "マイク感度", 1, 20, 0.5, "倍"],
+    ["th1", "しきい値1（半開き）", 1, 80, 1, ""],
+    ["th2", "しきい値2（全開）", 2, 100, 1, ""],
+    ["bounce", "喋るときの跳ね幅", 0, 60, 1, "px"],
+    ["idleBounce", "待機時の上下幅", 0, 30, 1, "px"],
+    ["size", "イラストの大きさ", 10, 100, 1, "%"],
+    ["posX", "横位置", 0, 100, 1, "%"],
+    ["posY", "縦位置（足元）", 20, 110, 1, "%"]
+  ];
+  const slidersBox = $("sliders");
+  for (const [key, label, min, max, step, unit] of SLIDERS) {
+    const row = document.createElement("label");
+    row.className = "row";
+    row.innerHTML = `<span class="name">${label}</span><input type="range" min="${min}" max="${max}" step="${step}"><span class="val"></span>`;
+    const input = row.querySelector("input"), val = row.querySelector(".val");
+    input.value = settings[key];
+    val.textContent = settings[key] + unit;
+    input.oninput = () => {
+      settings[key] = parseFloat(input.value);
+      if (key === "th1" && settings.th2 <= settings.th1) settings.th2 = settings.th1 + 1;
+      if (key === "th2" && settings.th1 >= settings.th2) settings.th1 = settings.th2 - 1;
+      val.textContent = settings[key] + unit;
+      publishSettings();
+    };
+    slidersBox.appendChild(row);
+  }
+  const blinkChk = $("blinkChk");
+  blinkChk.checked = settings.blink;
+  blinkChk.onchange = () => { settings.blink = blinkChk.checked; publishSettings(); };
+
+  /* ---- まばたき ---- */
+  (function scheduleBlink() {
+    setTimeout(() => {
+      if (settings.blink && (images.blink || !images.mouth0)) {
+        state.blink = true; publishState();
+        setTimeout(() => { state.blink = false; publishState(); }, 130);
+      }
+      scheduleBlink();
+    }, 2000 + Math.random() * 3500);
+  })();
+
+  /* ---- マイク音量 ---- */
+  let audioCtx = null;
+  $("startBtn").onclick = async () => {
+    if (audioCtx) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+      audioCtx = new AudioContext();
+      const src = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+      $("status").textContent = "聞き取り中…喋ってみて";
+      $("startBtn").textContent = "聞き取り中";
+      let smooth = 0, prevMouth = 0, silentSince = performance.now();
+      (function loop(now) {
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (const v of buf) sum += v * v;
+        const rms = Math.sqrt(sum / buf.length);
+        const level = Math.min(100, rms * settings.sensitivity * 100);
+        smooth = Math.max(level, smooth * 0.82); // 立ち上がり速く、落ちは緩やか
+        $("meter").style.width = smooth + "%";
+        const m = mouthLevel(smooth, settings.th1, settings.th2, prevMouth);
+        if (m !== prevMouth) { prevMouth = m; state.mouth = m; }
+        if (m > 0) silentSince = now;
+        state.speaking = now - silentSince < 350;
+        publishState();
+        // プレビューの跳ね
+        const t = now / 1000;
+        const y = state.speaking
+          ? -Math.abs(Math.sin(t * 11)) * settings.bounce * 0.6
+          : Math.sin(t * 1.8) * settings.idleBounce * 0.6;
+        preview.style.transform = `translateX(-50%) translateY(${y.toFixed(1)}px)`;
+        requestAnimationFrame(loop);
+      })(performance.now());
+    } catch (err) {
+      $("status").textContent = "マイクが使えなかった: " + err.message;
+    }
+  };
+
+  /* ---- 初期化 ---- */
+  (async () => {
+    const saved = await idbGet("images").catch(() => null);
+    if (saved) images = normalizeImages(saved);
+    renderSlots();
+    publishSettings();
+    publish("pt-images", images);
+    publishState();
+    preview.src = imageSrc(currentImageKey(state, images), images);
+  })();
+}
+</script>
+</body>
+</html>
