@@ -3,7 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ぴこぴこPNGTuber v3</title>
+<script>
+/* 自動更新チェック: version.json が新しければキャッシュを避けて1回だけ再読み込み */
+(function(){
+  var APP_VERSION = "v4";
+  try{
+    fetch("version.json?t=" + Date.now(), {cache:"no-store"})
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(j){
+        if(!j || !j.version || j.version === APP_VERSION) return;
+        var key = "autoupdate-tried-" + j.version;
+        if(sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, "1");
+        var u = new URL(location.href);
+        if(u.searchParams.get("v") === j.version) return;
+        u.searchParams.set("v", j.version);
+        location.replace(u.toString());
+      }).catch(function(){});
+  }catch(e){}
+})();
+</script>
+<title>ぴこぴこPNGTuber v4</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; margin: 0; background: #1a1a2e; color: #eee; }
@@ -42,7 +62,7 @@
 <div id="app"></div>
 <script>
 "use strict";
-/* ぴこぴこPNGTuber v3
+/* ぴこぴこPNGTuber v4
    聞き役ページ（このページ）でマイク音量を拾い、口の開き具合・まばたき・表情を
    Firebase Realtime Database 経由で OBS 表示ページへ送る。字幕ツールと同じ中継。 */
 const DATABASE_URL = "https://favorite-live-38408-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -232,7 +252,7 @@ if (mode === "listen") {
   const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=3";
   document.getElementById("app").innerHTML = `
   <div class="wrap">
-    <h1>🎭 ぴこぴこPNGTuber v3（聞き役）</h1>
+    <h1>🎭 ぴこぴこPNGTuber v4（聞き役）</h1>
     <div class="card">
       <button id="startBtn">マイクを始める</button>
       <span id="status" class="note">まだ始まってないよ</span>
