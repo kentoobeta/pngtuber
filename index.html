@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ぴこぴこPNGTuber v2</title>
+<title>ぴこぴこPNGTuber v3</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; margin: 0; background: #1a1a2e; color: #eee; }
@@ -42,7 +42,7 @@
 <div id="app"></div>
 <script>
 "use strict";
-/* ぴこぴこPNGTuber v2
+/* ぴこぴこPNGTuber v3
    聞き役ページ（このページ）でマイク音量を拾い、口の開き具合・まばたき・表情を
    Firebase Realtime Database 経由で OBS 表示ページへ送る。字幕ツールと同じ中継。 */
 const DATABASE_URL = "https://favorite-live-38408-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -73,9 +73,15 @@ settings.blinkRate = Number.isFinite(settings.blinkRate) ? Math.min(2, Math.max(
 /* ---------- transport: RTDB REST/SSE or BroadcastChannel ---------- */
 const useRTDB = !!DATABASE_URL && !DATABASE_URL.startsWith("__");
 const bc = useRTDB ? null : new BroadcastChannel("pngtuber-" + room);
+const publishChains = {};
 function publish(path, data) {
   if (useRTDB) {
-    fetch(`${DATABASE_URL}/rooms/${room}/${path}.json`, { method: "PUT", body: JSON.stringify(data) }).catch(() => {});
+    // 同じパスへの送信を直列化する。まばたきの true→false が
+    // ネットワーク上で追い越し合って順序が逆転するのを防ぐ。
+    const body = JSON.stringify(data);
+    publishChains[path] = (publishChains[path] || Promise.resolve())
+      .then(() => fetch(`${DATABASE_URL}/rooms/${room}/${path}.json`, { method: "PUT", body }))
+      .catch(() => {});
   } else bc.postMessage({ path, data });
 }
 const bcHandlers = {};
@@ -120,9 +126,15 @@ const SAMPLES = {
 let images = { mouth0: null, mouth1: null, mouth2: null, blink: null, exprs: [] };
 let state = { mouth: 0, speaking: false, blink: false, expr: null };
 
+/* まばたき画像が使えるか。目閉じを登録済み、またはサンプル顔
+   （口閉じ未登録）のときだけ。自分のイラスト登録済みで目閉じだけ無い場合は
+   サンプル顔が一瞬混ざらないよう、まばたきしない。 */
+function canBlink(imgs) { return !!(imgs.blink || !imgs.mouth0); }
 function currentImageKey(st, imgs) {
   if (st.expr && imgs.exprs.some(e => e.id === st.expr)) return "expr:" + st.expr;
-  if (st.blink && imgs.blink) return "blink";
+  // 以前は imgs.blink が必須だったため、サンプル顔（blink=null）では
+  // まばたき状態になっても目閉じ画像が選ばれず、瞬きしなかった。
+  if (st.blink && canBlink(imgs)) return "blink";
   return "mouth" + st.mouth;
 }
 function imageSrc(key, imgs) {
@@ -146,7 +158,7 @@ if (mode === "display") {
   document.getElementById("app").innerHTML = `<div id="stage"><div id="actor"></div></div>`;
   const actor = document.getElementById("actor");
   const imgEls = new Map(); // key -> img
-  let curKey = null, speaking = false, amp = 0;
+  let curKey = null, speaking = false, amp = 0, blinkHoldUntil = 0, blinkTimer = null;
 
   function ensureImg(key) {
     if (!imgEls.has(key)) {
@@ -156,12 +168,20 @@ if (mode === "display") {
       imgEls.set(key, el);
     }
     const el = imgEls.get(key);
+    el.style.height = settings.size + "vh";
     const src = imageSrc(key, images);
     if (el.dataset.src !== src) { el.src = src; el.dataset.src = src; }
     return el;
   }
   function render() {
-    const key = currentImageKey(state, images);
+    // 中継の遅延で true/false がほぼ同時に届いても、表示側で最低180msは
+    // 目閉じを見せる（短すぎて見えない／取りこぼす対策）。
+    if (state.blink) blinkHoldUntil = Math.max(blinkHoldUntil, performance.now() + 180);
+    const effState = { ...state, blink: state.blink || performance.now() < blinkHoldUntil };
+    if (!state.blink && effState.blink && !blinkTimer) {
+      blinkTimer = setTimeout(() => { blinkTimer = null; render(); }, blinkHoldUntil - performance.now() + 10);
+    }
+    const key = currentImageKey(effState, images);
     // 全スロットを事前に読み込んでおく（切替時のちらつき防止）
     for (const k of ["mouth0", "mouth1", "mouth2", "blink"]) ensureImg(k);
     for (const e of images.exprs) ensureImg("expr:" + e.id);
@@ -209,10 +229,10 @@ function normalizeImages(d) {
 
 /* ================= LISTEN（聞き役） ================= */
 if (mode === "listen") {
-  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=2";
+  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=3";
   document.getElementById("app").innerHTML = `
   <div class="wrap">
-    <h1>🎭 ぴこぴこPNGTuber v2（聞き役）</h1>
+    <h1>🎭 ぴこぴこPNGTuber v3（聞き役）</h1>
     <div class="card">
       <button id="startBtn">マイクを始める</button>
       <span id="status" class="note">まだ始まってないよ</span>
@@ -426,12 +446,12 @@ if (mode === "listen") {
      標準（1.0倍）は1.5〜4秒おき。頻度スライダーは間隔を割る倍率として効く。
      約18%で、短い間を置いてもう1回閉じる「2回連続」になる。 */
   function blinkOnce(done) {
-    if (!settings.blink || !(images.blink || !images.mouth0)) { done(); return; }
+    if (!settings.blink || !canBlink(images)) { done(); return; }
     state.blink = true; publishState();
     setTimeout(() => {
       state.blink = false; publishState();
       done();
-    }, 110 + Math.random() * 40);
+    }, 170 + Math.random() * 50);
   }
   (function scheduleBlink() {
     const rate = Number.isFinite(settings.blinkRate) ? Math.min(2, Math.max(0.5, settings.blinkRate)) : 1;
