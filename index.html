@@ -6,7 +6,7 @@
 <script>
 /* 自動更新チェック: version.json が新しければキャッシュを避けて1回だけ再読み込み */
 (function(){
-  var APP_VERSION = "v5";
+  var APP_VERSION = "v6";
   try{
     fetch("version.json?t=" + Date.now(), {cache:"no-store"})
       .then(function(r){ return r.ok ? r.json() : null; })
@@ -23,7 +23,7 @@
   }catch(e){}
 })();
 </script>
-<title>ぴこぴこPNGTuber v5</title>
+<title>ぴこぴこPNGTuber v6</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; margin: 0; background: #1a1a2e; color: #eee; }
@@ -62,7 +62,7 @@
 <div id="app"></div>
 <script>
 "use strict";
-/* ぴこぴこPNGTuber v5
+/* ぴこぴこPNGTuber v6
    聞き役ページ（このページ）でマイク音量を拾い、口の開き具合・まばたき・表情を
    Firebase Realtime Database 経由で OBS 表示ページへ送る。字幕ツールと同じ中継。 */
 const DATABASE_URL = "https://favorite-live-38408-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -72,6 +72,58 @@ const mode = params.get("mode") === "display" ? "display" : "listen";
 let room = params.get("room") || localStorage.getItem("pt-room") || "";
 if (!room) room = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("");
 localStorage.setItem("pt-room", room);
+
+/* ---------- バックグラウンド維持対策 ----------
+   Chromeは裏に回ったタブのタイマー・rAF・音声認識を間引いたり止めたりする。
+   聞き役開始時にほぼ無音の音を流し続けて「音声再生中」の扱いにし、
+   WakeLock（画面スリープ防止）も併用して間引きを避ける。停止時に解放する。 */
+const KeepAlive = (() => {
+  let ctx = null, osc = null, gain = null, wakeLock = null, wanted = false;
+  async function acquireWakeLock() {
+    try {
+      if (wanted && navigator.wakeLock && !document.hidden && !wakeLock) {
+        wakeLock = await navigator.wakeLock.request("screen");
+        wakeLock.addEventListener("release", () => { wakeLock = null; });
+      }
+    } catch (e) {}
+  }
+  async function start() {
+    wanted = true;
+    try {
+      if (!ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) {
+          ctx = new AC();
+          osc = ctx.createOscillator();
+          gain = ctx.createGain();
+          osc.frequency.value = 30;
+          gain.gain.value = 0.0005; // ほぼ無音（-66dB）
+          osc.connect(gain); gain.connect(ctx.destination);
+          osc.start();
+        }
+      }
+      if (ctx && ctx.state === "suspended") await ctx.resume();
+    } catch (e) {}
+    acquireWakeLock();
+  }
+  function stop() {
+    wanted = false;
+    try { if (osc) osc.stop(); } catch (e) {}
+    try { if (ctx) ctx.close(); } catch (e) {}
+    osc = gain = ctx = null;
+    try { if (wakeLock) wakeLock.release(); } catch (e) {}
+    wakeLock = null;
+  }
+  const revive = () => {
+    if (!wanted) return;
+    if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+    acquireWakeLock();
+  };
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) revive(); });
+  window.addEventListener("focus", revive);
+  return { start, stop };
+})();
+
 
 const DEFAULTS = {
   sensitivity: 6,      // 音量の増幅率
@@ -249,10 +301,10 @@ function normalizeImages(d) {
 
 /* ================= LISTEN（聞き役） ================= */
 if (mode === "listen") {
-  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=5";
+  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=6";
   document.getElementById("app").innerHTML = `
   <div class="wrap">
-    <h1>🎭 ぴこぴこPNGTuber v5（聞き役）</h1>
+    <h1>🎭 ぴこぴこPNGTuber v6（聞き役）</h1>
     <div class="card">
       <button id="startBtn">マイクを始める</button>
       <span id="status" class="note">まだ始まってないよ</span>
@@ -489,8 +541,13 @@ if (mode === "listen") {
 
   /* ---- マイク音量（開始/停止トグル） ---- */
   let audioCtx = null, micStream = null, rafId = null, micStarting = false;
+  let micWanted = false, tickFn = null, tickTimer = null;
   async function stopMic() {
+    micWanted = false;
+    KeepAlive.stop();
     if (rafId != null) { cancelAnimationFrame(rafId); rafId = null; }
+    if (tickTimer != null) { clearInterval(tickTimer); tickTimer = null; }
+    tickFn = null;
     if (micStream) {
       for (const track of micStream.getTracks()) track.stop();
       micStream = null;
@@ -509,15 +566,22 @@ if (mode === "listen") {
     $("status").textContent = "マイク停止中";
     $("startBtn").textContent = "マイクを始める";
   }
-  $("startBtn").onclick = async () => {
+  async function startMic() {
     if (micStarting) return;
-    if (audioCtx || micStream) { await stopMic(); return; }
     micStarting = true;
+    micWanted = true;
+    KeepAlive.start(); // 裏タブでも止まらないよう無音再生＋WakeLock
     $("startBtn").textContent = "マイク準備中…";
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
       });
+      // デバイス切替などでトラックが死んだら取り直す
+      for (const track of micStream.getAudioTracks()) {
+        track.onended = () => {
+          if (micWanted && !micStarting) setTimeout(() => { if (micWanted) startMic(); }, 1000);
+        };
+      }
       audioCtx = new AudioContext();
       const src = audioCtx.createMediaStreamSource(micStream);
       const analyser = audioCtx.createAnalyser();
@@ -527,7 +591,7 @@ if (mode === "listen") {
       $("status").textContent = "聞き取り中…喋ってみて";
       $("startBtn").textContent = "マイクを止める";
       let smooth = 0, prevMouth = 0, silentSince = performance.now();
-      const loop = now => {
+      tickFn = now => {
         if (!audioCtx) return; // 停止済みなら回さない
         analyser.getFloatTimeDomainData(buf);
         let sum = 0;
@@ -547,16 +611,37 @@ if (mode === "listen") {
           ? -Math.abs(Math.sin(t * 11)) * settings.bounce * 0.6
           : Math.sin(t * 1.8) * settings.idleBounce * 0.6;
         preview.style.transform = `translateX(-50%) translateY(${y.toFixed(1)}px)`;
+      };
+      const loop = now => {
+        if (!audioCtx) return;
+        tickFn(now);
         rafId = requestAnimationFrame(loop);
       };
       rafId = requestAnimationFrame(loop);
+      // rAFは裏タブで完全停止するので、intervalでも駆動する（裏でも口が動く）
+      tickTimer = setInterval(() => {
+        if (document.hidden && tickFn) tickFn(performance.now());
+      }, 100);
     } catch (err) {
       await stopMic();
       $("status").textContent = "マイクが使えなかった: " + err.message;
     } finally {
       micStarting = false;
     }
+  }
+  $("startBtn").onclick = async () => {
+    if (micStarting) return;
+    if (audioCtx || micStream) { await stopMic(); return; }
+    await startMic();
   };
+  // 画面復帰時: AudioContext再開＋死んでいたらマイク取り直し
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || !micWanted) return;
+    KeepAlive.start();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    const dead = !micStream || micStream.getAudioTracks().every(t => t.readyState === "ended");
+    if (dead && !micStarting) startMic();
+  });
 
   /* ---- 初期化 ---- */
   (async () => {
