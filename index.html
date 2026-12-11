@@ -6,7 +6,7 @@
 <script>
 /* 自動更新チェック: version.json が新しければキャッシュを避けて1回だけ再読み込み */
 (function(){
-  var APP_VERSION = "v6";
+  var APP_VERSION = "v7";
   try{
     fetch("version.json?t=" + Date.now(), {cache:"no-store"})
       .then(function(r){ return r.ok ? r.json() : null; })
@@ -23,7 +23,7 @@
   }catch(e){}
 })();
 </script>
-<title>ぴこぴこPNGTuber v6</title>
+<title>ぴこぴこPNGTuber v7</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; margin: 0; background: #1a1a2e; color: #eee; }
@@ -62,7 +62,7 @@
 <div id="app"></div>
 <script>
 "use strict";
-/* ぴこぴこPNGTuber v6
+/* ぴこぴこPNGTuber v7
    聞き役ページ（このページ）でマイク音量を拾い、口の開き具合・まばたき・表情を
    Firebase Realtime Database 経由で OBS 表示ページへ送る。字幕ツールと同じ中継。 */
 const DATABASE_URL = "https://favorite-live-38408-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -159,9 +159,31 @@ function publish(path, data) {
 const bcHandlers = {};
 function subscribe(path, cb) {
   if (useRTDB) {
-    const es = new EventSource(`${DATABASE_URL}/rooms/${room}/${path}.json`);
-    es.addEventListener("put", e => { const d = JSON.parse(e.data); if (d.data != null) cb(d.data); });
-    es.addEventListener("patch", e => { const d = JSON.parse(e.data); if (d.data != null) cb(d.data); });
+    /* SSE(EventSource)は接続枠を占有し、OBSの全ソースで枠を取り合って
+       字幕・テロップ・ベータが止まる原因になった（2026-12-12）。
+       ETag条件付きの連鎖ポーリングに変更（変化なしは304で本文なし）。 */
+    const url = `${DATABASE_URL}/rooms/${room}/${path}.json`;
+    const interval = /state|caption/.test(path) ? 180 : 1000;
+    let etag = null, lastBody = null;
+    (async () => {
+      for (;;) {
+        try {
+          const headers = etag ? { "If-None-Match": etag } : {};
+          const res = await fetch(url, { cache: "no-store", headers });
+          if (res.status !== 304 && res.ok) {
+            const et = res.headers.get("ETag");
+            if (et) etag = et;
+            const body = await res.text();
+            if (body !== lastBody) {
+              lastBody = body;
+              const d = JSON.parse(body);
+              if (d != null) cb(d);
+            }
+          }
+        } catch (e) {}
+        await new Promise(r => setTimeout(r, interval));
+      }
+    })();
   } else {
     bcHandlers[path] = cb;
     bc.onmessage = e => { const h = bcHandlers[e.data.path]; if (h) h(e.data.data); };
@@ -301,10 +323,10 @@ function normalizeImages(d) {
 
 /* ================= LISTEN（聞き役） ================= */
 if (mode === "listen") {
-  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=6";
+  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=7";
   document.getElementById("app").innerHTML = `
   <div class="wrap">
-    <h1>🎭 ぴこぴこPNGTuber v6（聞き役）</h1>
+    <h1>🎭 ぴこぴこPNGTuber v7（聞き役）</h1>
     <div class="card">
       <button id="startBtn">マイクを始める</button>
       <span id="status" class="note">まだ始まってないよ</span>
