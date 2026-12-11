@@ -6,7 +6,7 @@
 <script>
 /* 自動更新チェック: version.json が新しければキャッシュを避けて1回だけ再読み込み */
 (function(){
-  var APP_VERSION = "v7";
+  var APP_VERSION = "v8";
   try{
     fetch("version.json?t=" + Date.now(), {cache:"no-store"})
       .then(function(r){ return r.ok ? r.json() : null; })
@@ -23,7 +23,7 @@
   }catch(e){}
 })();
 </script>
-<title>ぴこぴこPNGTuber v7</title>
+<title>ぴこぴこPNGTuber v8</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; margin: 0; background: #1a1a2e; color: #eee; }
@@ -62,7 +62,7 @@
 <div id="app"></div>
 <script>
 "use strict";
-/* ぴこぴこPNGTuber v7
+/* ぴこぴこPNGTuber v8
    聞き役ページ（このページ）でマイク音量を拾い、口の開き具合・まばたき・表情を
    Firebase Realtime Database 経由で OBS 表示ページへ送る。字幕ツールと同じ中継。 */
 const DATABASE_URL = "https://favorite-live-38408-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -323,10 +323,10 @@ function normalizeImages(d) {
 
 /* ================= LISTEN（聞き役） ================= */
 if (mode === "listen") {
-  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=7";
+  const displayUrl = location.origin + location.pathname + "?mode=display&room=" + room + "&v=8";
   document.getElementById("app").innerHTML = `
   <div class="wrap">
-    <h1>🎭 ぴこぴこPNGTuber v7（聞き役）</h1>
+    <h1>🎭 ぴこぴこPNGTuber v8（聞き役）</h1>
     <div class="card">
       <button id="startBtn">マイクを始める</button>
       <span id="status" class="note">まだ始まってないよ</span>
@@ -337,6 +337,7 @@ if (mode === "listen") {
     <div class="card">
       <h2>OBSに貼るURL（ブラウザソース 1920×1080、背景透明）</h2>
       <input type="text" id="obsUrl" readonly value="${displayUrl}">
+      <button class="sub" id="copyUrl" style="margin-top:8px">URLをコピー</button> <span class="note" id="copyMsg"></span>
       <p class="note">この聞き役タブは配信中ずっと開いたままにしてね。URLを知ってる人はイラストを見られるので人に見せないで。</p>
       ${useRTDB ? "" : '<p class="note warn">⚠ ローカルモード: 同じブラウザのタブ同士でしか届きません（OBSには届きません）。</p>'}
     </div>
@@ -651,6 +652,10 @@ if (mode === "listen") {
       micStarting = false;
     }
   }
+  $("copyUrl").onclick = async () => {
+    try { await navigator.clipboard.writeText(displayUrl); $("copyMsg").textContent = "コピーしたよ"; }
+    catch (e) { $("obsUrl").select(); document.execCommand("copy"); $("copyMsg").textContent = "コピーしたよ"; }
+  };
   $("startBtn").onclick = async () => {
     if (micStarting) return;
     if (audioCtx || micStream) { await stopMic(); return; }
